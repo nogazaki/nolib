@@ -3,15 +3,27 @@
 #![no_std]
 
 use core::alloc::Layout;
-use core::{cell::UnsafeCell, marker::PhantomData, mem::size_of, ptr::NonNull};
+use core::marker::PhantomData;
+use core::ptr::null_mut;
+use core::slice::from_raw_parts_mut;
+use spin::mutex::Mutex;
 
 mod header;
 use header::BlockHeader;
 
+#[cfg(test)]
+mod tests;
+
+/* -------------------------------------------------------------------------------- */
+
 /// Minimal block size allocatable
-pub const MIN_BLOCK_SIZE: usize = size_of::<BlockHeader>();
-/// Order of the minimal block size allocatable
-const BASE_ORDER: usize = MIN_BLOCK_SIZE.trailing_zeros() as usize;
+const MIN_BLOCK_SIZE: usize = size_of::<BlockHeader>();
+
+/// Convert a block size to index
+#[rustfmt::skip]
+macro_rules! to_index { ($size:expr) => { ($size / MIN_BLOCK_SIZE).trailing_zeros() as usize }; }
+
+/* -------------------------------------------------------------------------------- */
 
 /// The buddy allocator
 ///
@@ -20,212 +32,168 @@ const BASE_ORDER: usize = MIN_BLOCK_SIZE.trailing_zeros() as usize;
 /// Create a heap and add a memory region to it:
 /// ```
 /// use buddy_allocator::*;
-/// use core::cell::UnsafeCell;
 ///
-/// let mut allocator = Allocator::<5>::new();
-/// let pool = UnsafeCell::new([0u8; 256]);
-/// let added_memory_size = unsafe { allocator.add_memory(&pool) };
+/// let mut allocator = BuddyAllocator::<5>::empty();
+/// let mut pool = [0_u8; 256];
+/// allocator.add_memory(&mut pool);
+///
+/// let memory = allocator.get_memory(1);
+/// assert!(memory.is_some());
 /// ```
 #[derive(Debug)]
-pub struct Allocator<'a, const ORDERS: usize> {
+pub struct BuddyAllocator<'a, const ORDERS: usize> {
     /// List of pointers to the first free block at each level
-    free_list: [BlockHeader; ORDERS],
-    /// Total memory size allocatable
-    total_size: usize,
+    free_lists: [BlockHeader; ORDERS],
+
     /// Phantom data, keeping memory pools added to this allocator valid
     _pd: PhantomData<&'a [u8]>,
 }
-impl<'a, const ORDERS: usize> Allocator<'a, ORDERS> {
-    /// Maximum block size allocatable, accessible with type
-    pub const MAX_BLOCK_SIZE: usize = 1 << (ORDERS + BASE_ORDER - 1);
 
-    /// Maximum block size allocatable, accessible with instance
-    pub const fn get_max_block_size(&self) -> usize {
-        Self::MAX_BLOCK_SIZE
+impl<const ORDERS: usize> Default for BuddyAllocator<'_, ORDERS> {
+    fn default() -> Self {
+        Self::empty()
     }
+}
+impl<'a, const ORDERS: usize> BuddyAllocator<'a, ORDERS> {
+    /// Maximum block size allocatable
+    pub const MAX_BLOCK_SIZE: usize = MIN_BLOCK_SIZE << (ORDERS - 1);
 
     /// Create an allocator with no memory yet
-    pub const fn new() -> Self {
-        Allocator {
-            free_list: [BlockHeader::new(); ORDERS],
-            total_size: 0,
+    pub const fn empty() -> Self {
+        BuddyAllocator {
+            free_lists: [const { BlockHeader::new() }; ORDERS],
             _pd: PhantomData,
         }
     }
 
-    /// Add a memory pool to the heap of this allocator
-    ///
-    /// # Safety
-    /// The caller must ensure that there is no reference that
-    /// point to the contents of the `UnsafeCell`.
-    pub unsafe fn add_memory(&mut self, pool: &'a UnsafeCell<[u8]>) -> usize {
-        let mut start = pool.get() as *mut u8 as usize;
-        let mut end = start + (*pool.get()).len();
-
-        // Ensure alignment
-        start = (start + MIN_BLOCK_SIZE - 1) & (!MIN_BLOCK_SIZE + 1);
-        end &= !MIN_BLOCK_SIZE + 1;
-
-        let mut added = 0;
-        while start + MIN_BLOCK_SIZE <= end {
-            // Block must be properly align before accommodating largest possible block that the allocator support
-            let size = Self::MAX_BLOCK_SIZE
-                .min(start & (!start + 1)) // Maximum alignment of current address
-                .min((end - start + 1).next_power_of_two() >> 1); // Maximum block size fits in remaining memory
-            let order = size.trailing_zeros() as usize - BASE_ORDER;
-
-            self.free_list[order].push(start as *mut _);
-            added += size;
-            start += size;
-        }
-
-        self.total_size += added;
-        added
-    }
-
-    /// Split a memory block with order of (`index` + `BASE_ORDER`) into 2 smaller block with order of (`index` + `BASE_ORDER` - 1)
+    /// Split a block of `index` in the free list to 2 smaller blocks of `index - 1`, if possible
     #[inline]
-    fn split_block(&mut self, index: usize) {
-        if let Some(block) = self.free_list[index].pop_next() {
-            let block_size = 1 << (index + BASE_ORDER - 1);
-            // SAFETY: pointer is within the larger block
-            let buddy = unsafe { (block as *mut u8).add(block_size) } as *mut BlockHeader;
-            // SAFETY: pointer is within the larger block, its size does not overflow
-            unsafe { self.free_list[index - 1].push(buddy) };
-            unsafe { self.free_list[index - 1].push(block) };
+    fn split(&mut self, index: usize) {
+        let Some(block) = self.free_lists.get_mut(index).and_then(BlockHeader::pop_next) else {
+            return;
+        };
+
+        let smaller_block_size = MIN_BLOCK_SIZE << (index - 1);
+
+        // SAFETY: pointer is within the larger block, alignment is guaranteed
+        let buddy = unsafe { block.byte_add(smaller_block_size) };
+        unsafe { self.free_lists[index - 1].push(buddy) };
+        unsafe { self.free_lists[index - 1].push(block) };
+    }
+
+    /// Add `block` into the free list at `index`
+    #[inline]
+    fn add_one_block(&mut self, mut block: *mut BlockHeader, mut index: usize) {
+        // This new block can't be combined with blocks smaller than itself
+        // Largest blocks can't be combined anymore
+        let range = index..self.free_lists.len() - 1;
+
+        for list in self.free_lists.get_mut(range).unwrap_or_default() {
+            let buddy_address = ((block as usize) ^ (MIN_BLOCK_SIZE << index)) as *mut BlockHeader;
+            let Some(buddy_node) = list
+                .iter_mut()
+                .find_map(|node| (node == buddy_address).then_some(unsafe { (*node).pop() }))
+            // .find(|&node| node == buddy_address)
+            // .map(|node| unsafe { (*node).pop() })
+            else {
+                // If it can't be combined at this index, then there would be no block at the next index to be combined
+                break;
+            };
+
+            block = block.min(buddy_node);
+            index += 1;
+        }
+
+        unsafe { self.free_lists.get_mut(index).map(|list| list.push(block)) };
+    }
+
+    /// Add a memory pool to the heap of this allocator
+    pub fn add_memory(&mut self, pool: &'a mut [u8]) {
+        // Ensure alignment
+        let offset = pool.as_ptr().align_offset(size_of::<BlockHeader>());
+
+        let mut start = pool.as_mut_ptr().wrapping_add(offset);
+        let end = pool.as_mut_ptr().wrapping_add(pool.len());
+
+        while start.wrapping_add(MIN_BLOCK_SIZE) <= end {
+            let remaining = unsafe { end.offset_from(start) } as usize;
+            // Block size must be
+            // - a power of 2
+            // - no larger than the maximum block size allocatable
+            // - no larger than the maximum alignment of current address
+            // - no larger than the remaining memory
+            let block_size = Self::MAX_BLOCK_SIZE
+                .min(1 << (start as usize).trailing_zeros())
+                .min((remaining + 1).next_power_of_two() >> 1);
+
+            self.add_one_block(start as *mut BlockHeader, to_index!(block_size));
+            start = start.wrapping_add(block_size);
         }
     }
 
-    /// Allocate a piece of memory from the pool, satisfying `layout` requirements
-    pub fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
-        let size = MIN_BLOCK_SIZE
-            .max(layout.size().next_power_of_two())
-            .max(layout.align());
-        let index = size.trailing_zeros() as usize - BASE_ORDER;
+    /// Allocate a piece of memory from the pool, guarantee to be at least `size`
+    #[must_use]
+    pub fn get_memory(&mut self, mut size: usize) -> Option<&'a mut [u8]> {
+        // The allocator can't allocate any memory block smaller than `MIN_BLOCK_SIZE`
+        // Characteristic of a buddy allocator also requires it to be a power of 2
+        size = size.next_power_of_two().max(MIN_BLOCK_SIZE);
 
-        for i in index..ORDERS {
-            // Find smallest order that is available for allocation
-            if self.free_list[i].is_tail() {
-                continue;
-            }
+        let index = to_index!(size);
+        let first_free_offset = self.free_lists.iter().skip(index).position(|list| !list.is_tail())?;
+        (0..first_free_offset).rev().for_each(|i| self.split(index + i + 1));
 
-            // Split the block if it is larger than requested, until a block of requested size is available
-            for j in (index + 1..i + 1).rev() {
-                self.split_block(j);
-            }
-
-            break;
-        }
-
-        self.free_list[index]
-            .pop_next()
-            .and_then(|ptr| NonNull::new(ptr as *mut u8))
-    }
-
-    /// Deallocate a piece of memory
-    pub fn deallocate(&mut self, ptr: NonNull<u8>, layout: Layout) {
-        let size = MIN_BLOCK_SIZE
-            .max(layout.size().next_power_of_two())
-            .max(layout.align());
-        let mut index = size.trailing_zeros() as usize - BASE_ORDER;
-
-        let mut block = ptr.as_ptr() as usize;
-        for list in self.free_list.iter_mut().skip(index) {
-            let buddy = block ^ (1 << (index + BASE_ORDER));
-            let mut has_buddy = false;
-
-            for node in list.iter_mut().skip(1) {
-                if node as usize != buddy {
-                    continue;
-                }
-
-                unsafe { (*node).pop() };
-                has_buddy = true;
-                break;
-            }
-
-            if has_buddy {
-                block = block.min(buddy);
-                index += 1;
-            } else {
-                break;
-            }
-        }
-
-        unsafe { self.free_list[index].push(block as *mut _) };
+        self.free_lists
+            .get_mut(index)
+            .and_then(|list| list.pop_next())
+            .map(|ptr| unsafe { from_raw_parts_mut(ptr as *mut u8, size) })
     }
 }
 
-/// TODO: too many transmute, any other approach ???
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use core::mem::{align_of, size_of_val, transmute};
-    use core::slice::from_raw_parts;
+/* -------------------------------------------------------------------------------- */
 
-    // Ensure that a byte array is align to this size, which enables it to be added to the heap as a full block
-    #[repr(align(256))]
-    #[derive(Clone, Copy)]
-    struct Aligned(u8);
+extern crate alloc;
+use alloc::alloc::GlobalAlloc;
 
-    const ORDERS: usize = align_of::<Aligned>().trailing_zeros() as usize - BASE_ORDER + 1;
-
-    #[test]
-    #[allow(clippy::shadow_unrelated)]
-    fn test_add_memory() {
-        let aligned_pool = [Aligned(0); 2];
-        let pool = unsafe { from_raw_parts(&aligned_pool as *const _ as *const u8, size_of_val(&aligned_pool)) };
-
-        let mut allocator = Allocator::<ORDERS>::new();
-        // Smaller than smallest pool that can be added
-        let added = unsafe { allocator.add_memory(transmute(&pool[..MIN_BLOCK_SIZE - 1])) };
-        assert_eq!(added, 0);
-        // Smallest pool that can be added
-        let added = unsafe { allocator.add_memory(transmute(&pool[..MIN_BLOCK_SIZE])) };
-        assert_eq!(added, MIN_BLOCK_SIZE);
-
-        let mut allocator = Allocator::<ORDERS>::new();
-        // Add biggest blocks
-        let added = unsafe { allocator.add_memory(transmute(pool)) };
-        assert_eq!(added, pool.len());
-
-        const ALL_BLOCKS_POOL_SIZE: usize = MIN_BLOCK_SIZE * ((2 << (ORDERS - 1)) - 1);
-        let mut allocator = Allocator::<ORDERS>::new();
-        // Add all block sizes
-        let added = unsafe { allocator.add_memory(transmute(&pool[..ALL_BLOCKS_POOL_SIZE])) };
-        assert_eq!(added, ALL_BLOCKS_POOL_SIZE);
+/// The buddy allocator, lock-able variant
+/// This is intended to be used for `#[global_allocator]`
+#[derive(Debug)]
+pub struct LockedBuddyAllocator<'a, const ORDERS: usize>(Mutex<BuddyAllocator<'a, ORDERS>>);
+impl<const ORDERS: usize> Default for LockedBuddyAllocator<'_, ORDERS> {
+    fn default() -> Self {
+        Self::new()
     }
+}
+impl<const ORDERS: usize> LockedBuddyAllocator<'_, ORDERS> {
+    /// Create an allocator with no memory yet
+    pub const fn new() -> Self {
+        Self(Mutex::new(BuddyAllocator::empty()))
+    }
+}
 
-    #[test]
-    #[allow(clippy::shadow_unrelated)]
-    fn test_memory_allocation() {
-        let aligned_pool = Aligned(0);
-        let pool = unsafe { from_raw_parts(&aligned_pool as *const _ as *const u8, size_of_val(&aligned_pool)) };
-
-        let mut allocator = Allocator::<ORDERS>::new();
-        // Add one biggest block
-        let added = unsafe { allocator.add_memory(transmute(pool)) };
-        assert_eq!(added, allocator.get_max_block_size());
-
-        // Request 1 bytes, which will allocate `MIN_LEAF_SIZE` bytes
-        let layout = Layout::array::<u8>(1).unwrap();
-        for slice in pool.chunks_exact(MIN_BLOCK_SIZE) {
-            let result = allocator.allocate(layout);
-            assert!(result.is_some_and(|ptr| ptr.as_ptr() as *const _ == slice.as_ptr()));
-        }
-
-        // No more memory to allocate
-        assert!(allocator.allocate(layout).is_none());
-
-        // Deallocate every requested block
-        for slice in pool.chunks_exact(MIN_BLOCK_SIZE) {
-            let ptr = NonNull::new(slice.as_ptr() as *mut _).unwrap();
-            allocator.deallocate(ptr, layout);
-        }
-
-        // Allocate maximum block size
-        let layout = Layout::array::<u8>(Allocator::<ORDERS>::MAX_BLOCK_SIZE).unwrap();
-        let result = allocator.allocate(layout);
-        assert!(result.is_some_and(|ptr| ptr.as_ptr() as *const _ == &pool[0]));
+impl<const ORDERS: usize> LockedBuddyAllocator<'static, ORDERS> {
+    /// Add memory to this allocator
+    ///
+    /// # Safety
+    /// `address` and `size` must be of a memory region that is not used by any other part of the program
+    pub unsafe fn add_memory(&self, address: *mut u8, size: usize) {
+        let pool = from_raw_parts_mut(address, size);
+        self.0.lock().add_memory(pool);
+    }
+}
+unsafe impl<const ORDERS: usize> Sync for LockedBuddyAllocator<'static, ORDERS> {}
+unsafe impl<const ORDERS: usize> Send for LockedBuddyAllocator<'static, ORDERS> {}
+unsafe impl<const ORDERS: usize> GlobalAlloc for LockedBuddyAllocator<'static, ORDERS> {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let size = layout.size().max(layout.align());
+        self.0
+            .try_lock()
+            .and_then(|mut inner| inner.get_memory(size))
+            .map(|reference| reference.as_mut_ptr())
+            .unwrap_or(null_mut())
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let size = layout.size().max(layout.align()).next_power_of_two();
+        let reference = from_raw_parts_mut(ptr, size);
+        self.0.lock().add_memory(reference);
     }
 }

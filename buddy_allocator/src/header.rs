@@ -3,7 +3,7 @@
 use core::ptr;
 
 /// An intrusive doubly linked list
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct BlockHeader {
     /// Pointer to previous header in the list
     prev: *mut BlockHeader,
@@ -68,13 +68,13 @@ impl BlockHeader {
 
     /// Return `true` if the list ended with this header
     #[inline]
-    pub(crate) fn is_tail(&self) -> bool {
+    pub(crate) const fn is_tail(&self) -> bool {
         self.next.is_null()
     }
 
     /// Return an mutable iterator over the headers in the list
     #[inline]
-    pub(crate) fn iter_mut(&mut self) -> Iter {
+    pub(crate) const fn iter_mut(&mut self) -> Iter {
         Iter { node: self }
     }
 }
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     #[allow(clippy::cognitive_complexity)]
     #[allow(clippy::shadow_unrelated)]
-    fn test_head_list() {
+    fn head_list() {
         let mut main_node = BlockHeader::new();
         let mut node_1 = BlockHeader::new();
         let mut node_2 = BlockHeader::new();
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn test_iter() {
+    fn iter() {
         let mut main_node = BlockHeader::new();
         let mut node_1 = BlockHeader::new();
         let mut node_2 = BlockHeader::new();
