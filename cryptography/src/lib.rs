@@ -13,3 +13,4 @@
 pub mod utils;
 
 pub mod hash;
+pub mod mac;
