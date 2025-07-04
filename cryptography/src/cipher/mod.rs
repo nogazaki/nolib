@@ -1,0 +1,3 @@
+//! Cipher
+
+pub mod block;

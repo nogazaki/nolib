@@ -8,6 +8,10 @@ edition = "2024"
 [dependencies]
 
 
+[features]
+aes-hw = []
+
+
 [lints.rust]
 keyword_idents = "warn"
 non_ascii_idents = "warn"
