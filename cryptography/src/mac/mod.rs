@@ -37,3 +37,6 @@ pub trait MacUser {
 
 mod hmac;
 pub use hmac::*;
+
+mod cmac;
+pub use cmac::*;
