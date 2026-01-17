@@ -1,91 +1,112 @@
-//! A buffer that can be used by `crate::utils::traits::BlockUser` types to store and process arbitrarily sized data
-
 use crate::utils::traits::BlockUser;
+use core::marker::PhantomData;
 
-/// A buffer that can be used by `crate::utils::traits::BlockUser` types to store and process arbitrarily sized data
-#[derive(Debug)]
-pub struct BlockBuffer<const BLOCK_SIZE: usize> {
-    /// Actual buffer storing the data
-    buf: [u8; BLOCK_SIZE],
+/// Marker for [`BlockBuffer`] to consume data as soon as they form a block
+/// An instance of [`BlockBuffer`] can be empty during processing
+#[derive(Debug, Default)]
+pub struct Greedy;
+/// Marker for [`BlockBuffer`] to always retain some data in its buffer
+/// An instance of [`BlockBuffer`] can only be empty when first initialized
+#[derive(Debug, Default)]
+pub struct Reserved;
+
+/// A buffer that can be used to store and process stream of data in blocks
+#[derive(Debug, Clone, Copy)]
+pub struct BlockBuffer<const BLOCK_SIZE: usize, T = Greedy> {
+    /// Buffer storing the data
+    pub(crate) buf: [u8; BLOCK_SIZE],
     /// Actual size of relevant data storing in `buf`
-    pos: usize,
-}
+    pub(crate) pos: usize,
 
-impl<const BLOCK_SIZE: usize> BlockUser for BlockBuffer<BLOCK_SIZE> {
+    /// Bind with T
+    pd: PhantomData<T>,
+}
+impl<const BLOCK_SIZE: usize, T> BlockUser for BlockBuffer<BLOCK_SIZE, T> {
+    #[type_const]
     const BLOCK_SIZE: usize = BLOCK_SIZE;
 }
-
-impl<const BLOCK_SIZE: usize> Default for BlockBuffer<BLOCK_SIZE> {
+impl<const BLOCK_SIZE: usize, T> Default for BlockBuffer<BLOCK_SIZE, T> {
     fn default() -> Self {
-        BlockBuffer {
-            buf: [0_u8; BLOCK_SIZE],
-            pos: 0,
-        }
+        let buf = [0; BLOCK_SIZE];
+        let pos = 0;
+        let pd = Default::default();
+
+        Self { buf, pos, pd }
+    }
+}
+impl<const BLOCK_SIZE: usize, T> BlockBuffer<BLOCK_SIZE, T> {
+    /// Reset the block buffer, storing nothing
+    pub fn reset(&mut self) {
+        self.buf.fill(0x00);
+        self.pos = 0;
     }
 }
 
-impl<const BLOCK_SIZE: usize> BlockBuffer<BLOCK_SIZE>
-where
-    [(); Self::BLOCK_SIZE]:,
-{
-    /// Create a new block buffer
-    pub fn new() -> Self {
-        BlockBuffer::default()
-    }
+impl<const BLOCK_SIZE: usize> BlockBuffer<BLOCK_SIZE, Greedy> {
+    /// Parse [`data`] by calling [`processor`] on the portion that fit into multiple blocks
+    /// and store the remainder in this buffer.
+    /// Any data that is currently in the buffer will be concatenated to the start of `data`
+    pub fn process(&mut self, data: &[u8], mut processor: impl FnMut(&[[u8; BLOCK_SIZE]])) {
+        let rem = (BLOCK_SIZE - self.pos) % BLOCK_SIZE;
+        let head_len = data.len().min(rem);
+        let (head, data) = data.split_at(head_len);
 
-    /// Get remaining size in bytes of this buffer
-    pub const fn get_remain(&self) -> usize {
-        BLOCK_SIZE - self.get_pos()
-    }
+        self.buf[self.pos..][..head_len].copy_from_slice(head);
+        self.pos += head_len;
 
-    /// Get pointer to the next unused byte of this buffer
-    pub const fn get_pos(&self) -> usize {
-        self.pos
-    }
-
-    /// Set the pointer to the next unused byte of this buffer
-    pub(crate) fn set_pos_unchecked(&mut self, pos: usize) {
-        self.pos = pos;
-    }
-
-    /// Get reference to current buffer
-    pub(crate) fn get_mut_buf(&mut self) -> &mut [u8; BLOCK_SIZE] {
-        &mut self.buf
-    }
-
-    /// Parse a data slice, calling `processor` on the portion that fit into multiple blocks
-    /// and store the remaining in this buffer.
-    /// Any data that is currently in the buffer will be concatenate to the start of `data`
-    pub fn process_data(&mut self, mut data: &[u8], mut processor: impl FnMut(&[[u8; BLOCK_SIZE]])) {
-        let len = data.len();
-
-        let pos = self.get_pos();
-        let rem = self.get_remain();
-
-        if len < rem {
-            self.buf[pos..][..len].copy_from_slice(data);
-            self.set_pos_unchecked(pos + len);
-
+        if self.pos == BLOCK_SIZE {
+            processor(core::array::from_ref(&self.buf));
+            self.reset();
+        }
+        if data.is_empty() {
             return;
         }
 
-        if pos != 0 {
-            let (left, right) = data.split_at(rem);
-            self.buf[pos..].copy_from_slice(left);
-            processor(core::slice::from_ref(&self.buf));
-
-            data = right;
-        }
-
-        let (blocks, tail) = Self::split_blocks(data);
+        let (blocks, tail) = data.as_chunks();
         if !blocks.is_empty() {
-            // SAFETY: `Self::BLOCK_SIZE` is `BLOCK_SIZE`
-            processor(unsafe { core::mem::transmute(blocks) });
+            processor(blocks);
         }
 
         self.buf[..tail.len()].copy_from_slice(tail);
-        self.buf[tail.len()..].fill(0);
-        self.set_pos_unchecked(tail.len());
+        self.pos = tail.len();
+
+        debug_assert!(self.pos < BLOCK_SIZE);
+    }
+}
+
+impl<const BLOCK_SIZE: usize> BlockBuffer<BLOCK_SIZE, Reserved> {
+    /// Parse [`data`] by calling [`processor`] on the portion that fit into multiple blocks
+    /// and store the remainder in this buffer.
+    /// Any data that is currently in the buffer will be concatenate to the start of `data`
+    pub fn process(&mut self, data: &[u8], mut processor: impl FnMut(&[[u8; BLOCK_SIZE]])) {
+        let rem = (BLOCK_SIZE - self.pos) % BLOCK_SIZE;
+        let head_len = data.len().min(rem);
+        let (head, data) = data.split_at(head_len);
+
+        self.buf[self.pos..][..head_len].copy_from_slice(head);
+        self.pos += head_len;
+
+        if data.is_empty() {
+            return;
+        }
+        if self.pos == BLOCK_SIZE {
+            processor(core::array::from_ref(&self.buf));
+            self.reset();
+        }
+
+        let (mut blocks, mut tail) = data.as_chunks();
+        if tail.is_empty() {
+            (tail, blocks) = blocks.split_last().unwrap_or_else(|| unreachable!());
+        }
+        if !blocks.is_empty() {
+            processor(blocks);
+        }
+
+        self.buf[..tail.len()].copy_from_slice(tail);
+        self.pos = tail.len();
+
+        debug_assert!(self.pos != 0);
+        debug_assert!(self.pos <= BLOCK_SIZE);
     }
 }
 
@@ -93,47 +114,170 @@ where
 mod tests {
     use super::*;
 
-    const BLOCK_SIZE: usize = 5;
-    const HALF_BLOCK_SIZE: usize = BLOCK_SIZE / 2;
+    /// States of data presented in a 3-byte buffer, index-able with expected position
+    #[rustfmt::skip]
+    const BUFFER_STATES: [[u8; 3]; 4] = [ [0x00, 0x00, 0x00], [0xff, 0x00, 0x00], [0xff, 0xff, 0x00], [0xff, 0xff, 0xff] ];
+
+    impl<T> BlockBuffer<3, T> {
+        #[rustfmt::skip]
+        /// Quickly create a block buffer that already contains an amount of data
+        fn start_at(pos: usize) -> Self {
+            Self { buf: BUFFER_STATES[pos], pos, pd: Default::default() }
+        }
+    }
+
+    /// Provide assertions for a block-processing closure
+    struct Processor<const N: usize> {
+        /// How many time has the processor been called
+        count: usize,
+        /// Expected length of the slice of blocks at certain call
+        expected: [usize; N],
+    }
+    impl<const N: usize> Processor<N> {
+        /// Assert properties of a slice of 3-bytes blocks
+        fn assert(&mut self, blocks: &[[u8; 3]]) {
+            assert_eq!(self.expected[self.count], blocks.len());
+            blocks.iter().for_each(|block| assert_eq!(block, &[0xff; 3]));
+            self.count += 1;
+        }
+    }
+    impl<const N: usize> Drop for Processor<N> {
+        fn drop(&mut self) {
+            assert_eq!(self.count, N);
+        }
+    }
+
+    /// Create a closure compatible with [`BlockBuffer::process`] with assertions
+    fn get_processor<const N: usize>(expected: [usize; N]) -> impl FnMut(&[[u8; 3]]) {
+        let mut processor = Processor { count: 0, expected };
+        move |blocks| processor.assert(blocks)
+    }
+
+    /* -------------------------------------------------- */
 
     #[test]
-    fn test_buffer_content() {
-        let data = [255; BLOCK_SIZE * 2];
-        let mut reference = [0; BLOCK_SIZE];
-
-        let mut buffer = BlockBuffer::<BLOCK_SIZE>::new();
-        buffer.process_data(&data[..HALF_BLOCK_SIZE], |_| {});
-        reference[..HALF_BLOCK_SIZE].fill(255);
-        assert_eq!(buffer.pos, HALF_BLOCK_SIZE);
-        assert_eq!(buffer.buf, reference);
-
-        buffer.process_data(&data[HALF_BLOCK_SIZE..][..BLOCK_SIZE - 1], |_| {});
-        reference.fill(0);
-        reference[..HALF_BLOCK_SIZE - 1].fill(255);
-        assert_eq!(buffer.pos, HALF_BLOCK_SIZE - 1);
-        assert_eq!(buffer.buf, reference);
-
-        buffer.process_data(&data[HALF_BLOCK_SIZE + BLOCK_SIZE - 1..], |_| {});
-        reference.fill(0);
+    fn greedy_buffer_empty_add_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(0);
+        buffer.process(&[0xff; 2], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0xff, 0x00]);
+        assert_eq!(buffer.pos, 2);
+    }
+    #[test]
+    fn greedy_buffer_empty_add_full_blocks() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(0);
+        buffer.process(&[0xff; 9], get_processor([3]));
+        assert_eq!(buffer.buf, [0x00, 0x00, 0x00]);
         assert_eq!(buffer.pos, 0);
-        assert_eq!(buffer.buf, reference);
+    }
+    #[test]
+    fn greedy_buffer_empty_add_full_blocks_and_one_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(0);
+        buffer.process(&[0xff; 7], get_processor([2]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
     }
 
     #[test]
-    fn test_processor() {
-        let data = [1_u8; BLOCK_SIZE + HALF_BLOCK_SIZE];
+    fn greedy_buffer_non_empty_add_into_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(1);
+        buffer.process(&[0xff; 1], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0xff, 0x00]);
+        assert_eq!(buffer.pos, 2);
+    }
+    #[test]
+    fn greedy_buffer_non_empty_add_into_full_blocks() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(1);
+        buffer.process(&[0xff; 8], get_processor([1, 2]));
+        assert_eq!(buffer.buf, [0x00, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 0);
+    }
+    #[test]
+    fn greedy_buffer_non_empty_add_into_full_blocks_and_one_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Greedy>::start_at(1);
+        buffer.process(&[0xff; 9], get_processor([1, 2]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
+    }
 
-        let mut buffer = BlockBuffer::<BLOCK_SIZE>::new();
-        let mut sum = 0;
+    /* -------------------------------------------------- */
 
-        buffer.process_data(&data[..HALF_BLOCK_SIZE], |blocks| {
-            sum += blocks.iter().fold(0, |s, block| s + block.iter().sum::<u8>());
-        });
-        assert_eq!(sum, 0);
+    #[test]
+    fn reserved_buffer_no_data_add_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(0);
+        buffer.process(&[0xff; 1], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
+    }
+    #[test]
+    fn reserved_buffer_no_data_add_one_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(0);
+        buffer.process(&[0xff; 3], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0xff, 0xff]);
+        assert_eq!(buffer.pos, 3);
+    }
+    #[test]
+    fn reserved_buffer_no_data_add_multiple_full_blocks() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(0);
+        buffer.process(&[0xff; 9], get_processor([2]));
+        assert_eq!(buffer.buf, [0xff, 0xff, 0xff]);
+        assert_eq!(buffer.pos, 3);
+    }
+    #[test]
+    fn reserved_buffer_no_data_add_full_blocks_and_one_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(0);
+        buffer.process(&[0xff; 7], get_processor([2]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
+    }
 
-        buffer.process_data(&data[HALF_BLOCK_SIZE..], |blocks| {
-            sum += blocks.iter().fold(0, |s, block| s + block.iter().sum::<u8>());
-        });
-        assert_eq!(sum as usize, BLOCK_SIZE);
+    #[test]
+    fn reserved_buffer_contain_full_block_add_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(3);
+        buffer.process(&[0xff; 1], get_processor([1]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
+    }
+    #[test]
+    fn reserved_buffer_contain_full_block_add_full_blocks() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(3);
+        buffer.process(&[0xff; 9], get_processor([1, 2]));
+        assert_eq!(buffer.buf, [0xff, 0xff, 0xff]);
+        assert_eq!(buffer.pos, 3);
+    }
+    #[test]
+    fn reserved_buffer_contain_full_block_add_full_blocks_and_one_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(3);
+        buffer.process(&[0xff; 7], get_processor([1, 2]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
+    }
+
+    #[test]
+    fn reserved_buffer_contain_non_full_block_add_into_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(1);
+        buffer.process(&[0xff; 1], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0xff, 0x00]);
+        assert_eq!(buffer.pos, 2);
+    }
+    #[test]
+    fn reserved_buffer_contain_non_full_block_add_into_one_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(1);
+        buffer.process(&[0xff; 2], |_| unreachable!());
+        assert_eq!(buffer.buf, [0xff, 0xff, 0xff]);
+        assert_eq!(buffer.pos, 3);
+    }
+    #[test]
+    fn reserved_buffer_contain_non_full_block_add_into_multiple_full_blocks() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(1);
+        buffer.process(&[0xff; 8], get_processor([1, 1]));
+        assert_eq!(buffer.buf, [0xff, 0xff, 0xff]);
+        assert_eq!(buffer.pos, 3);
+    }
+    #[test]
+    fn reserved_buffer_contain_non_full_block_add_into_full_blocks_and_one_non_full_block() {
+        let mut buffer = BlockBuffer::<_, Reserved>::start_at(1);
+        buffer.process(&[0xff; 6], get_processor([1, 1]));
+        assert_eq!(buffer.buf, [0xff, 0x00, 0x00]);
+        assert_eq!(buffer.pos, 1);
     }
 }
